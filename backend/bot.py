@@ -3,12 +3,21 @@
 One run_bot() call handles one phone call end to end. server.py spawns a fresh
 call of this function per WebRTC connection, so each call gets its own
 pipeline, LLM context and conversation history.
+
+STT, LLM and TTS are the Resilient* subclasses from resilient_services.py:
+each wraps the underlying provider call in bounded-retry, a per-attempt
+timeout, and a spoken fallback if every attempt is exhausted, so a transient
+provider failure degrades the call instead of silently killing it. A single
+OpenTelemetry span wraps the whole call, with child spans per stage attempt;
+a UsageAndMetricsSink tap at the end of the pipeline turns Pipecat's own
+token/character/audio usage metrics into cost accounting (see usage_sink.py).
 """
 
 import os
 from datetime import datetime
 
 import aiohttp
+import observability
 import store
 from dotenv import load_dotenv
 from loguru import logger
@@ -21,15 +30,15 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.services.elevenlabs.stt import ElevenLabsSTTService
-from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
+from resilient_services import ResilientLLMService, ResilientSTTService, ResilientTTSService
 from tools import book_appointment, cancel_appointment, check_doctor_availability
+from usage_sink import UsageAndMetricsSink
 
 load_dotenv(override=True)
 
@@ -67,8 +76,20 @@ Rules you must always follow:
 
 
 async def run_bot(webrtc_connection: SmallWebRTCConnection):
+    conversation_id = observability.new_id("call_")
+    observability.set_conversation_id(conversation_id)
+    observability.ACTIVE_CALLS.inc()
     logger.info("Starting bot for new call")
 
+    tracer = observability.get_tracer()
+    try:
+        with tracer.start_as_current_span("incoming_call", attributes={"conversation_id": conversation_id}):
+            await _run_bot(webrtc_connection, conversation_id)
+    finally:
+        observability.ACTIVE_CALLS.dec()
+
+
+async def _run_bot(webrtc_connection: SmallWebRTCConnection, conversation_id: str):
     async with aiohttp.ClientSession() as session:
         transport = SmallWebRTCTransport(
             webrtc_connection=webrtc_connection,
@@ -78,22 +99,35 @@ async def run_bot(webrtc_connection: SmallWebRTCConnection):
             ),
         )
 
-        stt = ElevenLabsSTTService(
+        # Constructed first so stt/llm's on_fallback can queue a spoken apology
+        # directly on it if their own provider calls are ultimately exhausted.
+        tts = ResilientTTSService(
             api_key=os.environ["ELEVENLABS_API_KEY"],
             aiohttp_session=session,
-        )
-
-        tts = ElevenLabsTTSService(
-            api_key=os.environ["ELEVENLABS_API_KEY"],
-            settings=ElevenLabsTTSService.Settings(
+            settings=ResilientTTSService.Settings(
                 voice=os.environ.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM"),
                 model="eleven_flash_v2_5",
             ),
         )
 
-        llm = GoogleLLMService(
+        async def speak_fallback(text: str) -> None:
+            await tts.queue_frame(TTSSpeakFrame(text))
+
+        stt = ResilientSTTService(
+            api_key=os.environ["ELEVENLABS_API_KEY"],
+            aiohttp_session=session,
+            on_fallback=speak_fallback,
+        )
+
+        llm = ResilientLLMService(
             api_key=os.environ["GOOGLE_API_KEY"],
             settings=GoogleLLMService.Settings(system_instruction=SYSTEM_PROMPT),
+            on_fallback=speak_fallback,
+            # Framework-level mid-stream resilience: re-issue the request once if
+            # the model accepts it but then stalls before its first chunk arrives.
+            # (Off by default upstream; our bounded-retry wrapper around stream
+            # setup in resilient_services.py handles outright request failures.)
+            retry_on_timeout=True,
         )
 
         @llm.event_handler("on_function_calls_started")
@@ -117,6 +151,7 @@ async def run_bot(webrtc_connection: SmallWebRTCConnection):
                 tts,
                 transport.output(),
                 assistant_aggregator,
+                UsageAndMetricsSink(conversation_id),
             ]
         )
 
