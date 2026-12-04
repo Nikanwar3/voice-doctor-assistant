@@ -11,6 +11,8 @@ dashboard to place the call and watch it happen in real time.
 - [Architecture](#architecture)
 - [Setup](#setup)
 - [The three tools](#the-three-tools)
+- [Observability & reliability](#observability--reliability)
+- [Running with Docker](#running-with-docker)
 - [Project structure](#project-structure)
 - [Pipeline description](#pipeline-description-for-the-submission-form)
 - [Notes](#notes--things-worth-knowing-before-youre-asked-about-them)
@@ -34,6 +36,18 @@ dashboard to place the call and watch it happen in real time.
 - [x] Booking/cancellation confirmation card inside the call screen (bonus)
 - [x] Dashboard rows flash when the agent books or cancels (bonus)
 - [x] Ring and end-call tones, mobile-friendly layout (bonus)
+
+**Part C — Observability & reliability**
+- [x] OpenTelemetry tracing across incoming call → STT → LLM → TTS → response, console exporter by default, OTLP when configured
+- [x] Prometheus `/metrics` endpoint + Grafana dashboard JSON + `docker-compose` services for both
+- [x] Separate latency histograms for API, STT, LLM and TTS (not one aggregate)
+- [x] Structured JSON logs carrying a request id and conversation id through every line of one call
+- [x] Bounded-exponential-backoff retry for STT/LLM/TTS provider calls
+- [x] Per-stage timeouts with a spoken fallback apology when a stage exhausts its retries
+- [x] `/health/live` and `/health/ready` (checks SQLite + provider API keys)
+- [x] Every tool call (book/cancel/check) recorded with outcome + reason, queryable via `/api/tool-calls`; `appointment_bookings_failed_total` metric
+- [x] Per-turn LLM token counts and $ cost, aggregate + per-conversation via `/api/usage`
+- [x] Dockerfiles for backend + frontend, `docker-compose.yml` (dev) + `docker-compose.prod.yml` (prod overlay)
 
 ## Stack
 
@@ -124,14 +138,132 @@ doesn't matter whether the caller says them with spaces, dashes, or a country
 code — `book_appointment` and `cancel_appointment` always match on the same
 normalized form.
 
+## Observability & reliability
+
+### Tracing
+
+`backend/observability.py` configures an OpenTelemetry `TracerProvider` on
+import. `OTEL_TRACES_EXPORTER` picks where spans go:
+
+- `console` (default) — one short summary line per finished span via loguru,
+  no external infra required.
+- `otlp` — spans ship to `OTEL_EXPORTER_OTLP_ENDPOINT` (an OTel Collector,
+  Jaeger, etc).
+- `none` — spans are created (so code depending on "a current span exists"
+  still works) but nothing is exported.
+
+Each call gets one root span (`incoming_call`), with a child span per
+STT/LLM/TTS attempt and per tool call, all tagged with `conversation_id` and
+`request_id`.
+
+### Metrics
+
+`GET /metrics` on the backend exposes Prometheus-format counters and
+histograms, including:
+
+| Metric | What it tracks |
+| --- | --- |
+| `api_request_latency_seconds` | HTTP request latency (separate from pipeline stages) |
+| `stt_latency_seconds` / `llm_latency_seconds` / `tts_latency_seconds` | **Separate** histograms per pipeline stage |
+| `pipeline_stage_retries_total` / `pipeline_stage_errors_total` / `pipeline_stage_fallbacks_total` | Retry attempts, exhausted-retry failures, and spoken fallbacks, by stage |
+| `tool_calls_total{tool,outcome}` | Every tool invocation, by outcome |
+| `appointment_bookings_failed_total{reason}` | Failed bookings specifically |
+| `llm_tokens_total{kind}`, `tts_characters_total`, `stt_audio_seconds_total`, `inference_cost_usd_total{stage}` | Usage and modeled $ cost |
+| `active_calls` | Gauge of in-progress calls |
+
+See [Running with Docker](#running-with-docker) for the bundled
+Prometheus + Grafana setup; the dashboard JSON lives at
+`deploy/grafana/dashboards/voice-doctor-assistant.json`.
+
+### Structured logging & correlation ids
+
+Every log line is one JSON object (`LOG_FORMAT=text` for human-readable
+instead) carrying `conversation_id` (one per call) and `request_id` (one per
+conversational turn — reset each time a new transcript comes in), so one
+call's logs can be pulled out of a shared stream:
+
+```bash
+docker compose logs backend | grep '"conversation_id": "call_abc123"'
+```
+
+### Retry, timeout & fallback
+
+`backend/resilience.py` + `backend/resilient_services.py` wrap each
+provider call (ElevenLabs STT, Gemini LLM, ElevenLabs TTS) in bounded
+exponential backoff with full jitter, a per-attempt timeout, and a spoken
+fallback apology if every attempt is exhausted — see the docstrings on
+`ResilientSTTService`/`ResilientLLMService`/`ResilientTTSService` for the
+reasoning behind each one's specific retry point (in short: TTS runs over
+HTTP rather than Pipecat's websocket variant specifically so a failed
+utterance can always be retried wholesale without risking duplicate audio).
+Tunable per stage via `{STT,LLM,TTS}_MAX_ATTEMPTS`, `*_TIMEOUT_SECONDS`,
+`*_RETRY_BASE_DELAY_SECONDS`, `*_RETRY_MAX_DELAY_SECONDS` (see `.env.example`).
+
+### Health checks
+
+- `GET /health/live` — process is up, no dependency checks.
+- `GET /health/ready` — 200 only if SQLite is reachable and both
+  `GOOGLE_API_KEY`/`ELEVENLABS_API_KEY` are configured; 503 otherwise.
+
+### Tool-call audit & cost tracking
+
+Every `check_doctor_availability` / `book_appointment` / `cancel_appointment`
+call is recorded (outcome, failure reason, duration) and queryable:
+
+```bash
+curl 'http://localhost:7860/api/tool-calls?tool_name=book_appointment&success=false'
+curl 'http://localhost:7860/api/usage'                     # aggregate totals
+curl 'http://localhost:7860/api/usage?conversation_id=call_abc123'
+```
+
+The $/token price table defaults to current Gemini Flash / ElevenLabs list
+pricing and is overridable via `.env` (`LLM_PROMPT_PER_1K_TOKENS_USD`, etc., or
+one `COST_TABLE_JSON` blob) — see `.env.example`.
+
+## Running with Docker
+
+```bash
+cp backend/.env.example backend/.env   # fill in GOOGLE_API_KEY, ELEVENLABS_API_KEY
+docker compose up --build
+```
+
+This starts four services on one network:
+
+| Service | URL | What |
+| --- | --- | --- |
+| `backend` | http://localhost:7860 | FastAPI + Pipecat voice pipeline |
+| `frontend` | http://localhost:5173 | React dashboard (nginx-served build) |
+| `prometheus` | http://localhost:9090 | Scrapes `backend:7860/metrics` every 10s |
+| `grafana` | http://localhost:3000 | Pre-provisioned "Voice Doctor Assistant" dashboard (anonymous viewer access in dev; `admin`/`admin`) |
+
+For a production-flavored run (no dev bind mounts, restart policies, JSON
+logs forced, Grafana auth required), copy `backend/.env.prod.example` to
+`backend/.env.prod`, set a `GRAFANA_ADMIN_PASSWORD`, and layer the prod
+overlay on top:
+
+```bash
+cp backend/.env.prod.example backend/.env.prod   # fill in real keys
+GRAFANA_ADMIN_PASSWORD=change-me \
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+```
+
 ## Project structure
 
 ```
 backend/
-  server.py     FastAPI app: WebRTC signaling (/api/offer) + REST API for the dashboard
-  bot.py        The Pipecat pipeline for one call (STT → LLM → TTS, VAD, system prompt)
-  tools.py      The three LLM-callable tool functions
-  store.py      SQLite-backed mock data layer (doctors, slots, appointments)
+  server.py              FastAPI app: WebRTC signaling (/api/offer), REST API, /metrics, /health/*
+  bot.py                 The Pipecat pipeline for one call (STT → LLM → TTS, VAD, system prompt)
+  tools.py                The three LLM-callable tool functions, instrumented with outcome tracking
+  store.py               SQLite-backed data layer (doctors, slots, appointments, tool calls, usage)
+  observability.py       Tracing, Prometheus metrics, structured logging, cost table
+  resilience.py          Generic bounded-retry/timeout helper used by every stage wrapper
+  resilient_services.py  STT/LLM/TTS subclasses: retry, timeout, spoken fallback
+  usage_sink.py           Pipeline tap: Pipecat usage metrics -> token/cost accounting
+  Dockerfile
+deploy/
+  prometheus/prometheus.yml                       Scrape config
+  grafana/provisioning/...                        Datasource + dashboard provisioning
+  grafana/dashboards/voice-doctor-assistant.json  The Grafana dashboard
 frontend/
   src/App.jsx                     Top-level layout and shared poll timer
   src/pipecatClient.js            PipecatClient + SmallWebRTCTransport setup
@@ -140,6 +272,9 @@ frontend/
   src/components/AppointmentsPanel.jsx Appointments list with new-row highlighting
   src/components/CallPhone.jsx         The phone-style call overlay
   src/components/Waveform.jsx          Canvas audio visualizer
+  Dockerfile, nginx.conf
+docker-compose.yml       Dev: backend + frontend + Prometheus + Grafana
+docker-compose.prod.yml  Prod overlay: restart policies, no dev mounts, env-file driven
 ```
 
 ## Pipeline description (for the submission form)
@@ -168,5 +303,8 @@ frontend/
   nothing about a prior call leaks into the next one.
 - Mock data lives in `backend/clinic.db`, created and seeded the first time
   `server.py` or `bot.py` runs. Delete the file to reset to the seed data.
-- No API keys are committed — `backend/.env` and `frontend/.env` are
-  git-ignored; only the `.env.example` files are tracked.
+- No API keys are committed — `backend/.env`, `backend/.env.prod` and
+  `frontend/.env` are git-ignored; only the `.env*.example` files are tracked.
+- Tool-call audit rows and usage/cost rows live in the same `clinic.db`
+  SQLite file as doctors/slots/appointments (see `store.py`); deleting the
+  file resets all of it, not just the clinic data.
