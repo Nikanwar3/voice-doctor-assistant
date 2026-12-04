@@ -2,3 +2,10 @@ pipecat-ai[google,elevenlabs,silero,webrtc]>=1.17.0
 fastapi>=0.115
 uvicorn[standard]>=0.34
 python-dotenv>=1.0
+
+# Observability: tracing, metrics, structured logging
+opentelemetry-api>=1.27
+opentelemetry-sdk>=1.27
+opentelemetry-exporter-otlp-proto-http>=1.27
+opentelemetry-instrumentation-fastapi>=0.48b0
+prometheus-client>=0.21
