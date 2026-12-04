@@ -8,6 +8,7 @@ handlers below are declared as plain `def`, which FastAPI itself off-loads to a
 worker thread.
 """
 
+import json
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -62,6 +63,30 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'booked',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                id INTEGER PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                request_id TEXT,
+                tool_name TEXT NOT NULL,
+                arguments TEXT,
+                success INTEGER NOT NULL,
+                error_reason TEXT,
+                duration_ms REAL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_calls_conversation ON tool_calls(conversation_id);
+            CREATE TABLE IF NOT EXISTS usage_events (
+                id INTEGER PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                characters INTEGER NOT NULL DEFAULT 0,
+                audio_seconds REAL NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_events_conversation ON usage_events(conversation_id);
             """
         )
         if conn.execute("SELECT COUNT(*) FROM doctors").fetchone()[0] == 0:
@@ -276,3 +301,133 @@ def list_appointments():
             "ORDER BY a.created_at DESC"
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def record_tool_call(
+    conversation_id: str,
+    request_id: str | None,
+    tool_name: str,
+    arguments: dict,
+    success: bool,
+    error_reason: str | None,
+    duration_ms: float,
+):
+    """Persist one tool invocation's outcome, for the /api/tool-calls audit endpoint."""
+    with _conn() as conn:
+        conn.execute(
+            "INSERT INTO tool_calls (conversation_id, request_id, tool_name, arguments, "
+            "success, error_reason, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                conversation_id,
+                request_id,
+                tool_name,
+                json.dumps(arguments, default=str),
+                1 if success else 0,
+                error_reason,
+                duration_ms,
+                datetime.now().isoformat(),
+            ),
+        )
+
+
+def list_tool_calls(
+    limit: int = 100,
+    tool_name: str | None = None,
+    success: bool | None = None,
+    conversation_id: str | None = None,
+):
+    query = "SELECT * FROM tool_calls WHERE 1 = 1 "
+    params: list = []
+    if tool_name:
+        query += "AND tool_name = ? "
+        params.append(tool_name)
+    if success is not None:
+        query += "AND success = ? "
+        params.append(1 if success else 0)
+    if conversation_id:
+        query += "AND conversation_id = ? "
+        params.append(conversation_id)
+    query += "ORDER BY created_at DESC LIMIT ?"
+    params.append(limit)
+
+    with _conn() as conn:
+        rows = conn.execute(query, params).fetchall()
+        results = []
+        for r in rows:
+            row = dict(r)
+            row["success"] = bool(row["success"])
+            try:
+                row["arguments"] = json.loads(row["arguments"]) if row["arguments"] else {}
+            except json.JSONDecodeError:
+                pass
+            results.append(row)
+        return results
+
+
+def record_usage_event(
+    conversation_id: str,
+    stage: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    characters: int = 0,
+    audio_seconds: float = 0.0,
+    cost_usd: float = 0.0,
+):
+    """Persist one stage's resource usage, for per-conversation and aggregate cost reporting."""
+    with _conn() as conn:
+        conn.execute(
+            "INSERT INTO usage_events (conversation_id, stage, prompt_tokens, completion_tokens, "
+            "characters, audio_seconds, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                conversation_id,
+                stage,
+                prompt_tokens,
+                completion_tokens,
+                characters,
+                audio_seconds,
+                cost_usd,
+                datetime.now().isoformat(),
+            ),
+        )
+
+
+def get_conversation_usage(conversation_id: str):
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(prompt_tokens), 0) as prompt_tokens, "
+            "COALESCE(SUM(completion_tokens), 0) as completion_tokens, "
+            "COALESCE(SUM(characters), 0) as characters, "
+            "COALESCE(SUM(audio_seconds), 0) as audio_seconds, "
+            "COALESCE(SUM(cost_usd), 0) as cost_usd, "
+            "COUNT(*) as event_count "
+            "FROM usage_events WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        return dict(row)
+
+
+def get_usage_summary(limit_conversations: int = 20):
+    """Aggregate totals across all calls, plus a per-conversation breakdown."""
+    with _conn() as conn:
+        totals = conn.execute(
+            "SELECT COALESCE(SUM(prompt_tokens), 0) as prompt_tokens, "
+            "COALESCE(SUM(completion_tokens), 0) as completion_tokens, "
+            "COALESCE(SUM(characters), 0) as characters, "
+            "COALESCE(SUM(audio_seconds), 0) as audio_seconds, "
+            "COALESCE(SUM(cost_usd), 0) as cost_usd, "
+            "COUNT(DISTINCT conversation_id) as conversation_count "
+            "FROM usage_events"
+        ).fetchone()
+        per_conversation = conn.execute(
+            "SELECT conversation_id, "
+            "SUM(prompt_tokens) as prompt_tokens, SUM(completion_tokens) as completion_tokens, "
+            "SUM(characters) as characters, SUM(audio_seconds) as audio_seconds, "
+            "SUM(cost_usd) as cost_usd, MAX(created_at) as last_activity_at "
+            "FROM usage_events GROUP BY conversation_id "
+            "ORDER BY last_activity_at DESC LIMIT ?",
+            (limit_conversations,),
+        ).fetchall()
+        return {
+            "totals": dict(totals),
+            "conversations": [dict(r) for r in per_conversation],
+        }
