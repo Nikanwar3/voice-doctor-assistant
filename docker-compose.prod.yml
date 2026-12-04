@@ -1,0 +1,35 @@
+# Production-flavored overlay: no dev bind mounts (run the image as built, not
+# live-mounted source), restart policies, and env-file driven config pointed
+# at .env.prod instead of .env. Layer on top of the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+
+services:
+  backend:
+    env_file:
+      - ./backend/.env.prod
+    environment:
+      HOST: 0.0.0.0
+      PORT: "7860"
+      LOG_FORMAT: json
+    volumes: !reset []
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  frontend:
+    build:
+      args:
+        VITE_BACKEND_URL: ${PUBLIC_BACKEND_URL:-http://localhost:7860}
+    restart: unless-stopped
+
+  prometheus:
+    restart: unless-stopped
+
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD for production}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    restart: unless-stopped

@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  - job_name: voice-doctor-assistant-backend
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:7860"]
+        labels:
+          service: voice-doctor-assistant
