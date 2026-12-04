@@ -1,5 +1,6 @@
 # Backend (Python)
 backend/.env
+backend/.env.prod
 backend/clinic.db
 backend/__pycache__/
 backend/**/__pycache__/
