@@ -4,13 +4,78 @@ Pipecat builds each tool's JSON schema automatically from the function's type
 hints and its Google-style docstring, so the functions below are plain async
 functions — no separate schema object to keep in sync. Each one offloads its
 SQLite work to a thread so the pipeline's event loop never blocks on disk I/O.
+
+Every call is also recorded (outcome, reason, duration) via ``store.record_tool_call``
+and counted in Prometheus, so failed bookings/cancellations are visible on a
+dashboard and queryable through ``GET /api/tool-calls`` — not just in logs.
 """
 
 import asyncio
+import time
 
 import store
 from loguru import logger
 from pipecat.services.llm_service import FunctionCallParams
+
+from observability import (
+    APPOINTMENT_BOOKINGS_FAILED_TOTAL,
+    TOOL_CALLS_TOTAL,
+    conversation_id_var,
+    get_tracer,
+    request_id_var,
+)
+
+tracer = get_tracer()
+
+
+async def _run_tool(tool_name: str, arguments: dict, work):
+    """Shared instrumentation wrapper: span, timing, outcome metric, and audit row.
+
+    ``work`` is a zero-arg async callable returning the tool's result dict. A
+    result dict is treated as a failure for metrics/audit purposes when it has
+    an ``"ok": False`` or ``"found": False`` field; anything else (including a
+    plain dict with neither field) counts as success — the lookup itself did
+    not error, even if it found nothing.
+    """
+    conversation_id = conversation_id_var.get()
+    request_id = request_id_var.get()
+    start = time.monotonic()
+    error_reason: str | None = None
+    try:
+        with tracer.start_as_current_span(
+            f"tool_call.{tool_name}",
+            attributes={"conversation_id": conversation_id, "request_id": request_id},
+        ):
+            result = await work()
+        success = result.get("ok", result.get("found", True))
+        if not success:
+            error_reason = result.get("error", result.get("message", "unknown"))
+    except Exception as exc:
+        success = False
+        error_reason = f"{type(exc).__name__}: {exc}"
+        result = {"ok": False, "error": "internal_error"}
+        logger.exception(f"{tool_name} raised an unexpected error")
+
+    duration_ms = (time.monotonic() - start) * 1000
+    TOOL_CALLS_TOTAL.labels(tool=tool_name, outcome="success" if success else "failure").inc()
+    if tool_name == "book_appointment" and not success:
+        APPOINTMENT_BOOKINGS_FAILED_TOTAL.labels(reason=error_reason or "unknown").inc()
+
+    await asyncio.to_thread(
+        store.record_tool_call,
+        conversation_id,
+        request_id,
+        tool_name,
+        arguments,
+        success,
+        error_reason,
+        duration_ms,
+    )
+    logger.info(
+        f"{tool_name} outcome={'success' if success else 'failure'} "
+        f"duration_ms={duration_ms:.1f} reason={error_reason}"
+    )
+    return result
 
 
 async def check_doctor_availability(params: FunctionCallParams, doctor_name: str, date: str):
@@ -24,13 +89,17 @@ async def check_doctor_availability(params: FunctionCallParams, doctor_name: str
             Pass "any" to see all upcoming availability regardless of date.
     """
     logger.info(f"check_doctor_availability(doctor_name={doctor_name!r}, date={date!r})")
-    results = await asyncio.to_thread(store.list_available_slots, doctor_name, date)
-    if not results:
-        await params.result_callback(
-            {"found": False, "message": "No matching doctor or no open slots for that date."}
-        )
-        return
-    await params.result_callback({"found": True, "availability": results})
+
+    async def work():
+        results = await asyncio.to_thread(store.list_available_slots, doctor_name, date)
+        if not results:
+            return {"found": False, "message": "No matching doctor or no open slots for that date."}
+        return {"found": True, "availability": results}
+
+    result = await _run_tool(
+        "check_doctor_availability", {"doctor_name": doctor_name, "date": date}, work
+    )
+    await params.result_callback(result)
 
 
 async def book_appointment(
@@ -52,7 +121,15 @@ async def book_appointment(
         f"book_appointment(phone={phone_number!r}, doctor={doctor_name!r}, "
         f"date={date!r}, time={time!r})"
     )
-    result = await asyncio.to_thread(store.book_slot, doctor_name, date, time, phone_number)
+
+    async def work():
+        return await asyncio.to_thread(store.book_slot, doctor_name, date, time, phone_number)
+
+    result = await _run_tool(
+        "book_appointment",
+        {"phone_number": phone_number, "doctor_name": doctor_name, "date": date, "time": time},
+        work,
+    )
     await params.result_callback(result)
 
 
@@ -69,5 +146,11 @@ async def cancel_appointment(params: FunctionCallParams, phone_number: str, date
             appointment regardless of date.
     """
     logger.info(f"cancel_appointment(phone={phone_number!r}, date={date!r})")
-    result = await asyncio.to_thread(store.cancel_by_phone, phone_number, date)
+
+    async def work():
+        return await asyncio.to_thread(store.cancel_by_phone, phone_number, date)
+
+    result = await _run_tool(
+        "cancel_appointment", {"phone_number": phone_number, "date": date}, work
+    )
     await params.result_callback(result)
